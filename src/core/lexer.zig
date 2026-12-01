@@ -182,6 +182,9 @@ pub const Lexer = struct {
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
             if (!std.ascii.isAlphanumeric(c) and c != '_') break;
+            if (c == '(' or c == '"' or c == '\'') {
+                printErr(stl, stc, "zgsh: line {d}, col: {d}: operation not currently supported\n");
+            }
             self.advance(1);
         }
 
@@ -201,6 +204,9 @@ pub fn expandVar(env: std.process.Environ.Map, tokens: Token, alloc: std.mem.All
     }
     return tokens;
 }
+
+//TODO: handle 2>
+// TODO: more tests
 
 test "milestone.." {
     {
