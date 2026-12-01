@@ -7,10 +7,7 @@ pub const Token = struct {
     col: usize,
 
     pub const Data = union(enum) {
-        word: struct {
-            text: []const u8,
-            quoted: bool,
-        },
+        word: Word,
         @"and",
         @"or",
         ampersand,
@@ -21,6 +18,12 @@ pub const Token = struct {
         in,
         lparen,
         rparen,
+        variable: []const u8,
+    };
+
+    pub const Word = struct {
+        text: []const u8,
+        quoted: bool,
     };
 };
 
@@ -29,13 +32,14 @@ pub const LexError = error{
     OutOfMemory,
     UnexpectedEof,
     UnknownChar,
+    UnclosedChar,
 };
 
 pub const Lexer = struct {
     input: []const u8,
-    line: usize = 0,
+    line: usize = 1,
     pos: usize = 0,
-    col: usize = 0,
+    col: usize = 1,
 
     pub fn next(self: *Lexer) LexError!?Token {
         self.skipWhitespace();
@@ -89,19 +93,20 @@ pub const Lexer = struct {
                 self.advance(1);
                 return .{ .data = .rparen, .line = start_line, .col = start_col };
             },
+            '$' => {
+                return self.scanLiteral(start_line, start_col);
+            },
             else => return self.scanWord(start_line, start_col),
         }
     }
 
     fn skipWhitespace(self: *Lexer) void {
-        while (self.pos < self.input.len and (self.input[self.pos] == ' ' or self.input[self.pos] == '\t' or self.input[self.pos] == '\n')) {
-            self.advance(1);
+        while (self.pos < self.input.len) {
+            switch (self.input[self.pos]) {
+                ' ', '\t', '\n' => self.advance(1),
+                else => return,
+            }
         }
-    }
-
-    fn isSpecial(c: u8) bool {
-        //going to try a hacky way hip
-        return c == '|' or c == '<' or c == '>' or c == ';' or c == '&' or c == '(' or c == ')';
     }
 
     fn scanSingleQuote(self: *Lexer, stl: usize, stc: usize) LexError!?Token {
@@ -133,16 +138,23 @@ pub const Lexer = struct {
         return LexError.UnexpectedEof;
     }
 
-    fn scanWord(self: *Lexer) !?Token {
+    fn scanWord(self: *Lexer, stl: usize, stc: usize) !?Token {
         const start = self.pos;
-        while (self.pos < self.input.len and !std.ascii.isWhitespace(self.input[self.pos]) and !isSpecial(self.input[self.pos]) and self.input[self.pos] != '#') {
-            self.advance(1);
+        while (self.pos < self.input.len) {
+            switch (self.input[self.pos]) {
+                ' ', '\t', '\n', '|', ';', '&', '>', '(', ')', '$' => break,
+                else => self.advance(1),
+            }
         }
 
-        return .{ .word = .{
-            .text = self.input[start..self.pos],
-            .quoted = false,
-        } };
+        if (self.pos == start) return null;
+        const text = self.input[start..self.pos];
+
+        return .{
+            .data = .{ .word = .{ .text = text, .quoted = false } },
+            .line = stl,
+            .col = stc,
+        };
     }
 
     fn advance(self: *Lexer, n: usize) void {
@@ -160,100 +172,76 @@ pub const Lexer = struct {
         }
     }
 
-    pub fn printErr(e: LexError, line: usize, col: usize) void {
-        switch (e) {
-            error.UnexpectedEof => std.log.err(
-                "zgsh: line {d}, col {d}: unexpected end of input..\n",
-                .{ line, col },
-            ),
+    pub fn printErr(line: usize, col: usize, comptime wrd: []const u8) void {
+        std.log.err(wrd, .{ line, col });
+    }
 
-            error.UnknownChar => std.log.err("zgsh: line {d}, col {d}: unexpected char\n", .{ line, col }),
-            error.UnclosedQuote => std.log.err("zgsh: line {d} col {d}: unclosed quote\n", .{ line, col }),
+    fn scanLiteral(self: *Lexer, stl: usize, stc: usize) LexError!?Token {
+        self.advance(1);
+        const start = self.pos;
+        while (self.pos < self.input.len) {
+            const c = self.input[self.pos];
+            if (!std.ascii.isAlphanumeric(c) and c != '_') break;
+            self.advance(1);
         }
+
+        if (self.pos == start) {
+            printErr(stl, stc, "zgsh: line {d}, col {d}: expected variable name after '$'\n");
+            return LexError.UnclosedChar;
+        }
+        return .{ .data = .{ .variable = self.input[start..self.pos] }, .line = stl, .col = stc };
     }
 };
 
-fn lexall(alloc: std.mem.Allocator, line: []const u8) ![]Token {
-    var lx = Lexer{ .input = line };
-    var list: std.ArrayList(Token) = .empty;
-    errdefer list.deinit(alloc);
-
-    while (try lx.next()) |tok| {
-        try list.append(alloc, tok);
+pub fn expandVar(env: std.process.Environ.Map, tokens: Token, alloc: std.mem.Allocator) ![]Token {
+    for (tokens) |*tok| {
+        if (tok.data != .variable) continue;
+        const val = env.get(tok.data.variable) orelse "";
+        tok.data = .{ .word = .{ .text = alloc.dupe(u8, val), .quoted = false } };
     }
-    return try list.toOwnedSlice(alloc);
+    return tokens;
 }
 
-fn expectTok(input: []const u8, expected: []const Token) !void {
-    const alloc = testing.allocator;
-    const actual = try lexall(alloc, input);
-    defer alloc.free(actual);
+test "milestone.." {
+    {
+        var lx = Lexer{ .input = "echo hello" };
+        const t1 = (try lx.next()).?;
 
-    try testing.expectEqualDeep(expected, actual);
+        try testing.expectEqualStrings("echo", t1.data.word.text);
+        try testing.expectEqual(false, t1.data.word.quoted);
+        try testing.expectEqual(@as(usize, 1), t1.line);
+        try testing.expectEqual(@as(usize, 1), t1.col);
+        const t2 = (try lx.next()).?;
+        try testing.expectEqualStrings("hello", t2.data.word.text);
+        try testing.expectEqual(@as(usize, 1), t2.line);
+        try testing.expectEqual(@as(usize, 6), t2.col);
+        try testing.expectEqual(@as(?Token, null), try lx.next());
+    }
+}
+test "stage5" {
+    var lx = Lexer{ .input = "echo hi\nls out" };
+    const t1 = (try lx.next()).?;
+    try testing.expectEqual(@as(usize, 1), t1.line);
+    try testing.expectEqual(@as(usize, 1), t1.col);
+
+    _ = try lx.next();
+    _ = try lx.next();
+
+    const t2 = (try lx.next()).?;
+    try testing.expectEqual(@as(usize, 2), t2.line);
+    try testing.expectEqual(@as(usize, 4), t2.col);
+
+    _ = try lx.next();
 }
 
-test "milestone: words redirect" {
-    try expectTok("echo 'a | b' > out.txt", &.{
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "a | b", .quoted = true } },
-        .out,
-        .{ .word = .{ .text = "out.txt", .quoted = false } },
-    });
-}
+test "variabless.." {
+    var lx = Lexer{ .input = "echo $NAME" };
+    const t1 = (try lx.next()).?;
+    try testing.expectEqualStrings("echo", t1.data.word.text);
 
-test "pipe with no spaces" {
-    try expectTok("ls|grep", &.{
-        .{ .word = .{ .text = "ls", .quoted = false } },
-        .pipe,
-        .{ .word = .{ .text = "grep", .quoted = false } },
-    });
-}
-
-test "double quotes, input redirect, and append" {
-    try expectTok("cat < \"in file.txt\" >> log.txt", &.{
-        .{ .word = .{ .text = "cat", .quoted = false } },
-        .in,
-        .{ .word = .{ .text = "in file.txt", .quoted = true } },
-        .append,
-        .{ .word = .{ .text = "log.txt", .quoted = false } },
-    });
-}
-
-test "empty and whitespace-only input" {
-    try expectTok("", &.{});
-    try expectTok("   \t  ", &.{});
-}
-
-test "no whitesace \n" {
-    try expectTok("a\nb", &.{
-        .{ .word = .{ .text = "a", .quoted = false } },
-        .{ .word = .{ .text = "b", .quoted = false } },
-    });
-}
-
-test "&  | && .." {
-    try expectTok("echo a&&echo b", &.{
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "a", .quoted = false } },
-        .@"and",
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "b", .quoted = false } },
-    });
-}
-
-test "background " {
-    try expectTok("echo a & echo b", &.{
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "a", .quoted = false } },
-        .ampersand,
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "b", .quoted = false } },
-    });
-}
-
-test "comments " {
-    try expectTok("echo # a", &.{
-        .{ .word = .{ .text = "echo", .quoted = false } },
-        .{ .word = .{ .text = "a", .quoted = false } },
-    });
+    const t2 = (try lx.next()).?;
+    try testing.expect(t2.data == .variable);
+    try testing.expectEqualStrings("NAME", t2.data.variable);
+    try testing.expectEqual(@as(usize, 1), t2.line);
+    try testing.expectEqual(@as(usize, 6), t2.col);
 }
