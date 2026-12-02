@@ -1,75 +1,190 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
+const Alloc = std.mem.Allocator;
 
-pub const ParseError = error{
-    UnexpectedToken,
-    OutOfMemory,
-};
+pub const Error = error{ SyntaxError, OutOfMemory };
 
-pub fn parse(line: []const u8, alloc: std.mem.Allocator) ParseError!ast.Ast {
-    var lx = lexer.Lexer.init(line);
-    var commands: std.ArrayList(ast.Command) = .empty;
-    var current = ast.Command.init();
-    var seen_pipe = false;
+pub const Diag = struct { msg: []const u8, line: usize, col: usize };
 
-    while (try lx.next()) |tok| switch (tok) {
-        .word => |w| {
-            if (seen_pipe) {
-                try commands.append(alloc, current);
-                current = ast.Command.init();
-                seen_pipe = false;
-            }
+pub const Parser = struct {
+    tokens: []const lexer.Token,
+    pos: usize = 0,
+    diag: ?Diag = null,
+    alloc: Alloc,
 
-            try current.addArg(.{ .text = w.text, .quoted = w.quoted }, alloc);
-        },
-
-        .pipe => {
-            if (current.argv.items.len == 0) {
-                return ParseError.UnexpectedToken;
-            }
-            try commands.append(alloc, current);
-            current = ast.Command.init();
-            seen_pipe = true;
-        },
-
-        .redirect_in, .redirect_out, .redirect_append => {
-            if (seen_pipe) {
-                try commands.append(alloc, current);
-                current = ast.Command.init();
-                seen_pipe = false;
-            }
-
-            const kind: ast.Redirkind = switch (tok) {
-                .redirect_in => .input,
-                .redirect_out => .outut,
-                .redirect_append => .append,
-                else => unreachable,
-            };
-            try current.addRedir(.{
-                .fd = if (kind == .input) 0 orelse 1,
-                .kind = kind,
-                .path = tok.word.text,
-            }, alloc);
-        },
-    };
-
-    if (seen_pipe) {
-        return ParseError.UnexpectedToken;
+    pub fn peek(self: *Parser) ?lexer.Token {
+        if (self.pos >= self.tokens.len) return null;
+        return self.tokens[self.pos];
     }
 
-    if (commands.items.len == 0) {
-        if (current.argv.items.len == 0) {
-            return ParseError.UnexpectedToken;
+    pub fn advance(self: *Parser) ?lexer.Token {
+        const t = self.peek() orelse "";
+        self.pos += 1;
+        return t;
+    }
+
+    pub fn fail(self: *Parser, t: ?lexer.Token, msg: []const u8) Error {
+        if (t) |tok| {
+            self.diag = .{ .msg = msg, .line = tok.line, .col = tok.line };
+        } else {
+            const lst = if (self.tokens.len > 0) self.tokens[self.tokens.len - 1] else return self.failE(msg);
+            self.diag = .{ .msg = msg, .line = lst.line, .col = lst.col };
+        }
+        return Error.SyntaxError;
+    }
+
+    fn failE(self: *Parser, msg: []const u8) Error {
+        self.diag = .{ .msg = msg, .line = 1, .col = 1 };
+        return Error.SyntaxError;
+    }
+
+    fn parseRedir(self: *Parser) Error!ast.Redir {
+        const op = self.peek() orelse return self.fail(null, "expected filename after redirection");
+        _ = self.advance();
+        const tar = self.peek() orelse return self.fail(null, "expected filename after redirection");
+        if (tar.data != .word) return self.fail(null, "expected filename after redirection");
+        _ = self.advance();
+        return .{
+            .kind = switch (op.data) {
+                .out => .out,
+                .in => .in,
+                .append => .append,
+                else => unreachable,
+            },
+            .target = .{
+                .text = tar.data.word,
+                .quoted = tar.quoted,
+                .line = tar.line,
+                .col = tar.col,
+            },
+            .line = op.line,
+            .col = op.col,
+        };
+    }
+
+    fn parseCommand(self: *Parser) Error!ast.Command {
+        const start = self.peek() orelse return self.fail(null, "unexpected command");
+        var wrds: std.Arraylist(ast.Word) = .empty;
+        var redirs: std.ArrayList(ast.Redir) = .empty;
+        while (self.peek()) |tok| {
+            switch (tok.data) {
+                .word => {
+                    _ = self.advance();
+                    try wrds.append(self.alloc, .{
+                        .text = try self.alloc.dupe(u8, tok.data.word.text),
+                        .quoted = tok.data.word.quoted,
+                        .line = tok.line,
+                        .col = tok.col,
+                    });
+                },
+                .out, .append, .in => {
+                    try redirs.append(self.alloc, try self.parseRedir());
+                },
+                .@"and", .@"or", .pipe, .semicolon, .ampersand, .lparen, .rparen => break,
+                .variable => unreachable,
+            }
         }
 
-        return .{ .stmt = .{ .simple = current } };
+        if (wrds.items.len == 0 and redirs.items.len == 0) {
+            return switch (start.data) {
+                .pipe => self.fail(start, "unexpected '|'"),
+                .@"and", .@"or" => self.fail(start, "unexpected token"),
+                else => self.fail(start, "expected command"),
+            };
+        }
+
+        return .{
+            .words = try wrds.toOwnedSlice(self.alloc),
+            .redirs = try redirs.toOwnedSlice(self.alloc),
+            .line = start.line,
+            .col = start.col,
+        };
     }
 
-    if (current.argv.items.len == 0) {
-        return ParseError.UnexpectedToken;
+    fn parsePipeline(self: *Parser) Error!ast.Pipeline {
+        const cmd: std.ArrayList(ast.Command) = .empty;
+        try cmd.append(self.alloc, try self.parseCommand());
+        const start = self.peek() orelse return self.fail(null, "expected command");
+        while (start == .pipe) {
+            _ = self.advance();
+            try cmd.append(self.alloc, try self.parseCommand());
+        }
+
+        return .{ .commands = cmd.toOwnedSlice(self.alloc), .line = start.line, .col = start.col };
     }
 
-    try commands.append(alloc, current);
-    return .{ .stmt = .{ .pipeline = .{ .commands = commands } } };
-}
+    fn parseConnector(self: *Parser) Error!ast.Connector {
+        const pek = self.peek() orelse return self.fail(null, "expected command");
+        return switch (pek.data) {
+            .semicolon => {
+                _ = self.advance();
+                return .semicolon;
+            },
+            .ampersand => {
+                _ = self.advance();
+                return .ampersand;
+            },
+            .@"and" => {
+                _ = self.advance();
+                return .@"and";
+            },
+            .@"or" => {
+                _ = self.advance();
+                return .@"or";
+            },
+            else => return .semicolon,
+        };
+    }
+
+    fn parse(self: *Parser) Error!ast.ShellList {
+        var items = std.ArrayList(ast.Item).empty;
+
+        while (self.peek()) |_| {
+            const pipeline = try self.parsePipeline();
+
+            var connector: ast.Connector = .semicolon;
+
+            if (self.peek()) |next| {
+                switch (next.data) {
+                    .semicolon, .ampersand, .@"and", .@"or" => {
+                        connector = self.parseConnector();
+
+                        if (self.peek() == null) {
+                            switch (next.data) {
+                                .@"and" => {
+                                    return self.fail(
+                                        next,
+                                        "expected command after '&&'",
+                                    );
+                                },
+                                .@"or" => {
+                                    return self.fail(
+                                        next,
+                                        "expected command after '||'",
+                                    );
+                                },
+                                else => {},
+                            }
+                        }
+                    },
+                    .pipe => {
+                        return self.fail(next, "unexpected token");
+                    },
+                    else => {},
+                }
+            }
+
+            try items.append(self.allocator, .{
+                .pipeline = pipeline,
+                .connec = connector,
+                .line = pipeline.line,
+                .col = pipeline.col,
+            });
+        }
+
+        return .{
+            .items = try items.toOwnedSlice(self.allocator),
+        };
+    }
+};
