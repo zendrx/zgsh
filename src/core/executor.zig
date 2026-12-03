@@ -7,6 +7,9 @@ const linux = std.os.linux;
 
 pub const Exec = struct {
     alloc: Alloc,
+    env: *std.process.Environ.Map,
+    exit_req: bool = false,
+    exist_status: u8 = 0,
     last_status: u8 = 0,
 
     const Self = @This();
@@ -284,9 +287,9 @@ pub const Exec = struct {
             // but only for standalone foreground commands.
             if (!background and pipeline.commands.len == 1) {
                 const cmd = pipeline.commands[0];
-
-                if (isStatefulBuiltin(cmd)) {
-                    try self.execBuiltin(cmd);
+                const builtin = @import("builtin/built.zig");
+                if (builtin.isStatefulBuiltin(cmd)) {
+                    try builtin.exec(self.alloc, self.env, cmd);
                 } else {
                     try self.execPipeline(pipeline, false);
                 }
@@ -318,12 +321,4 @@ pub const Exec = struct {
 
         self.alloc.free(argvz[0..cmd.word.len :null]);
     }
-
-    fn execBuilin(self: *Self, cmd: ast.Command) !void {}
 };
-
-fn isStatefulBuiltin(cmd: ast.Command) bool {
-    if (cmd.word.len == 0) return false;
-    const name = cmd.word[0].text;
-    return (std.mem.eql(u8, name, "cd") or std.mem.eql(u8, name, "unset") or std.mem.eql(u8, name, "export") or std.mem.eql(u8, name, "exit"));
-}
