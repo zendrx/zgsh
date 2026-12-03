@@ -1,5 +1,5 @@
 const std = @import("std");
-const ast = @import("../ast.zig");
+const ast = @import("../core/ast.zig");
 
 pub fn exec(
     cmd: ast.Command,

@@ -1,6 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
-const ast = @import("../ast.zig");
+const ast = @import("../core/ast.zig");
 
 pub fn exec(cmd: ast.Command, fd: linux.fd_t) !void {
     var start: usize = 1;

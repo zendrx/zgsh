@@ -25,13 +25,15 @@ pub const Exec = struct {
     fn fork() !i32 {
         const rc = linux.fork();
         if (linux.errno(rc) != .SUCCESS) return error.ForkError;
+        const res: i32 = @intCast(rc);
+        return res;
     }
 
     fn execvv(self: *Self, argv: [*:null]const ?[*:0]const u8) !void {
         const cmd = argv[0] orelse return error.EmptyCommand;
         const cmdn = std.mem.span(cmd);
-        const ini = helm.Helm{ .alloc = self.alloc, .env = self.env };
-        const path = ini.pathlook(cmdn) orelse error.CommandNotFound;
+        var ini = helm.Helm{ .alloc = self.alloc, .env = self.env.* };
+        const path = (try ini.pathlook(cmdn)) orelse return error.CommandNotFound;
         const envp = ini.getenvP() catch return error.GetVarFailed;
         const rc = linux.execve(path.ptr, argv, envp.slice);
         defer {
@@ -93,7 +95,7 @@ pub const Exec = struct {
         for (pipes) |*p| {
             var fds: [2]std.posix.fd_t = undefined;
 
-            const rc = linux.pipe2(&fds, 0);
+            const rc = linux.pipe2(&fds, .{});
 
             if (linux.errno(rc) != .SUCCESS) {
                 return error.PipeFailed;
@@ -247,7 +249,7 @@ pub const Exec = struct {
                 if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
                 const fd: linux.fd_t = @intCast(rc);
                 const dup = linux.dup2(fd, 0);
-                if (linux.errno(dup)) {
+                if (linux.errno(dup) != .SUCCESS) {
                     _ = linux.close(fd);
                     return error.DupFailed;
                 }
@@ -287,9 +289,9 @@ pub const Exec = struct {
             // but only for standalone foreground commands.
             if (!background and pipeline.commands.len == 1) {
                 const cmd = pipeline.commands[0];
-                const builtin = @import("builtin/built.zig");
+                const builtin = @import("../builtin/built.zig");
                 if (builtin.isStatefulBuiltin(cmd)) {
-                    try builtin.exec(self.alloc, self.env, cmd);
+                    try builtin.exec(self.alloc, self.env, cmd, &self.exit_req, &self.exist_status, self.last_status);
                 } else {
                     try self.execPipeline(pipeline, false);
                 }

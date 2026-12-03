@@ -19,7 +19,7 @@ pub const Parser = struct {
     }
 
     pub fn advance(self: *Parser) ?lexer.Token {
-        const t = self.peek() orelse "";
+        const t = self.peek() orelse return null;
         self.pos += 1;
         return t;
     }
@@ -53,8 +53,8 @@ pub const Parser = struct {
                 else => unreachable,
             },
             .target = .{
-                .text = tar.data.word,
-                .quoted = tar.quoted,
+                .text = tar.data.word.text,
+                .quoted = tar.data.word.quoted,
                 .line = tar.line,
                 .col = tar.col,
             },
@@ -65,7 +65,7 @@ pub const Parser = struct {
 
     fn parseCommand(self: *Parser) Error!ast.Command {
         const start = self.peek() orelse return self.fail(null, "unexpected command");
-        var wrds: std.Arraylist(ast.Word) = .empty;
+        var wrds: std.ArrayList(ast.Word) = .empty;
         var redirs: std.ArrayList(ast.Redir) = .empty;
         while (self.peek()) |tok| {
             switch (tok.data) {
@@ -95,23 +95,23 @@ pub const Parser = struct {
         }
 
         return .{
-            .words = try wrds.toOwnedSlice(self.alloc),
-            .redirs = try redirs.toOwnedSlice(self.alloc),
+            .word = try wrds.toOwnedSlice(self.alloc),
+            .redir = try redirs.toOwnedSlice(self.alloc),
             .line = start.line,
             .col = start.col,
         };
     }
 
     fn parsePipeline(self: *Parser) Error!ast.Pipeline {
-        const cmd: std.ArrayList(ast.Command) = .empty;
+        var cmd: std.ArrayList(ast.Command) = .empty;
         try cmd.append(self.alloc, try self.parseCommand());
         const start = self.peek() orelse return self.fail(null, "expected command");
-        while (start == .pipe) {
+        while (start.data == .pipe) {
             _ = self.advance();
             try cmd.append(self.alloc, try self.parseCommand());
         }
 
-        return .{ .commands = cmd.toOwnedSlice(self.alloc), .line = start.line, .col = start.col };
+        return .{ .commands = try cmd.toOwnedSlice(self.alloc), .line = start.line, .col = start.col };
     }
 
     fn parseConnector(self: *Parser) Error!ast.Connector {
@@ -137,7 +137,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parse(self: *Parser) Error!ast.ShellList {
+    pub fn parse(self: *Parser) Error!ast.ShellList {
         var items = std.ArrayList(ast.Item).empty;
 
         while (self.peek()) |_| {
@@ -148,7 +148,7 @@ pub const Parser = struct {
             if (self.peek()) |next| {
                 switch (next.data) {
                     .semicolon, .ampersand, .@"and", .@"or" => {
-                        connector = self.parseConnector();
+                        connector = try self.parseConnector();
 
                         if (self.peek() == null) {
                             switch (next.data) {
@@ -175,7 +175,7 @@ pub const Parser = struct {
                 }
             }
 
-            try items.append(self.allocator, .{
+            try items.append(self.alloc, .{
                 .pipeline = pipeline,
                 .connec = connector,
                 .line = pipeline.line,
@@ -184,7 +184,7 @@ pub const Parser = struct {
         }
 
         return .{
-            .items = try items.toOwnedSlice(self.allocator),
+            .items = try items.toOwnedSlice(self.alloc),
         };
     }
 };

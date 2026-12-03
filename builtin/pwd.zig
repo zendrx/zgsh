@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn exec() !void {
-    var buf: [4096]u8 = .undefined;
+    var buf: [4096]u8 = undefined;
     const rc = std.os.linux.getcwd(&buf, buf.len);
     if (std.os.linux.errno(rc) != .SUCCESS) return error.PwdFailed;
     const len: usize = @intCast(rc);

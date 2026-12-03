@@ -34,7 +34,6 @@ pub const Helm = struct {
                 try self.alloc.dupe(u8, command)
             else
                 try self.alloc.print(
-                    self.alloc,
                     "{s}/{s}",
                     .{ dir, command },
                 );
