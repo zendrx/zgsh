@@ -104,14 +104,16 @@ pub const Parser = struct {
 
     fn parsePipeline(self: *Parser) Error!ast.Pipeline {
         var cmd: std.ArrayList(ast.Command) = .empty;
-        try cmd.append(self.alloc, try self.parseCommand());
-        const start = self.peek() orelse return self.fail(null, "expected command");
-        while (start.data == .pipe) {
+        const first = try self.parseCommand();
+        try cmd.append(self.alloc, first);
+
+        while (self.peek()) |tok| {
+            if (tok.data != .pipe) break;
+
             _ = self.advance();
             try cmd.append(self.alloc, try self.parseCommand());
         }
-
-        return .{ .commands = try cmd.toOwnedSlice(self.alloc), .line = start.line, .col = start.col };
+        return .{ .commands = try cmd.toOwnedSlice(self.alloc), .line = first.line, .col = first.col };
     }
 
     fn parseConnector(self: *Parser) Error!ast.Connector {

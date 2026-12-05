@@ -4,22 +4,39 @@ const ast = @import("core/ast.zig");
 const parser = @import("core/parser.zig");
 const lexer = @import("core/lexer.zig");
 const Alloc = std.mem.Allocator;
-const Io = std.Io;
+const linux = std.os.linux;
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
     const env = init.environ_map;
     const alloc_gpa = init.gpa;
     const arena = init.arena;
-    defer arena.deinit();
     const alloc_arena = arena.allocator();
     var buffer: [4096]u8 = undefined;
     var exe_ = exec.Exec{ .alloc = alloc_gpa, .env = env };
+
     while (!exe_.exit_req) {
-        _ = std.os.linux.write(1, "zgsh> ".ptr, 1);
-        var reader = Io.File.stdin().reader(io, &buffer).interface;
-        const in = try reader.takeDelimiterInclusive('\n');
-        const input = buffer[0..in.len];
+        _ = linux.write(1, "zgsh> ".ptr, 6);
+
+        var len: usize = 0;
+
+        while (len < buffer.len) {
+            const rc = linux.read(0, buffer[len..].ptr, 1);
+
+            if (linux.errno(rc) != .SUCCESS) {
+                return error.ReadFailed;
+            }
+
+            if (rc == 0) {
+                if (len == 0) return;
+                break;
+            }
+
+            len += 1;
+
+            if (buffer[len - 1] == '\n') break;
+        }
+
+        const input = buffer[0..len];
         var lex = lexer.Lexer{ .input = input };
         var toke = std.ArrayList(lexer.Token).empty;
 
